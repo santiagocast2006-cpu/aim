@@ -247,12 +247,17 @@
   };
 
   // ---------- workouts as the "Strava" tools the page calls ----------
-  const SPORT = { run: "Run", gym: "WeightTraining", rest: "Walk" };
+  const SPORT = { run: "Run", gym: "WeightTraining", ride: "Ride", rest: "Walk" };
+  // A watch ride saved before rides had a kind has kind "" and the name "Ride": it still counts as a ride.
   const localISO = (sec) => { const d = new Date(sec * 1000), z = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}`; };
-  function dedupe(ws) { // one workout in both Health and Strava counts once: same kind, starting within 3 minutes
+  // One workout recorded twice counts once (Health and Strava, or the watch and a bike computer on one ride): same kind, and
+  // starting within 3 minutes or overlapping for at least half of the shorter one. WorkoutMatch.sameSession in the iPhone app.
+  const sameSession = (a, b) => a.kind === b.kind && (Math.abs(a.startedAt - b.startedAt) < 180
+    || Math.min(a.startedAt + (a.moving || 0), b.startedAt + (b.moving || 0)) - Math.max(a.startedAt, b.startedAt) > 0.5 * Math.min(a.moving || 0, b.moving || 0));
+  function dedupe(ws) {
     const score = (w) => (w.streams ? 4 : 0) + ((w.laps || []).length ? 2 : 0) + (String(w.id).startsWith("strava:") ? 0 : 1);
     const out = [];
-    [...ws].sort((a, b) => score(b) - score(a)).forEach((w) => { if (!out.some((o) => o.kind === w.kind && Math.abs(o.startedAt - w.startedAt) < 180)) out.push(w); });
+    [...ws].sort((a, b) => score(b) - score(a)).forEach((w) => { if (!out.some((o) => sameSession(o, w))) out.push(w); });
     return out;
   }
   let workoutRows = null;
@@ -267,7 +272,7 @@
       const from = String((a && a.range_start) || "").slice(0, 10);
       const ws = dedupe(await workouts()).filter((w) => !from || w.date >= from).sort((x, y) => y.startedAt - x.startedAt);
       return { activities: ws.map((w) => ({
-        id: w.id, name: w.name, sport_type: SPORT[w.kind] || "Other", start_local: w.date + localISO(w.startedAt).slice(10),
+        id: w.id, name: w.name, sport_type: SPORT[w.kind || (w.name === "Ride" ? "ride" : "")] || "Other", start_local: w.date + localISO(w.startedAt).slice(10),
         summary: { distance: w.distance || 0, moving_time: w.moving || 0, relative_effort: w.effort || 0, elevation_gain: w.elevation || 0, total_calories: w.kcal || 0 },
       })), has_next_page: false };
     },
@@ -1371,7 +1376,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       weeks: Array.isArray(d.weeks) ? d.weeks.map((w) => ({
         id: String(w.id || uid()),
         name: String(w.name || "Week"),
-        days: Array.isArray(w.days) ? w.days.map((x) => ({ id: String(x.id || uid()), name: String(x.name || "Session"), status: x.status === "draft" ? "draft" : "published", kind: ["run", "gym", "rest"].includes(x.kind) ? x.kind : "", dist: Number(x.dist) || 0 })) : [],
+        days: Array.isArray(w.days) ? w.days.map((x) => ({ id: String(x.id || uid()), name: String(x.name || "Session"), status: x.status === "draft" ? "draft" : "published", kind: ["run", "gym", "ride", "rest"].includes(x.kind) ? x.kind : "", dist: Number(x.dist) || 0 })) : [],
       })) : [],
     };
   }
@@ -1835,7 +1840,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   const RV = { all: false, days: new Map() };
   window.aimProgressRange = (all) => { RV.all = !!all; render(); };
   const RV_LABEL = { long: "Long runs", steady: "Steady runs", easy: "Easy runs", intervals: "Interval runs", tempo: "Tempo runs", otherRun: "Other runs",
-    strength: "Strength", hyrox: "HYROX", race: "Races", other: "Other sessions" };
+    strength: "Strength", hyrox: "HYROX", ride: "Rides", race: "Races", other: "Other sessions" };
   const RV_ORDER = Object.keys(RV_LABEL);
   const RV_SPEED = ["intervals", "tempo", "steady"]; // the pace metric is about speed work
   const RV_TOL = 10;     // a rep is on target up to 10 s/mi slower: the watch's pace-alert band for work steps
@@ -1847,6 +1852,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     if (x.day.kind === "rest" || isRest(x.day.name)) return null;
     const s = splitDay(x.day.name).rest.toLowerCase();
     if (x.day.kind === "gym") return /hyrox|sled|wall ?balls?|roxzone|\bsim\b/.test(s) ? "hyrox" : "strength";
+    if (x.day.kind === "ride") return "ride";
     if (x.day.kind !== "run") return "other";
     if (s.includes("long")) return "long";
     if (s.includes("tempo") || s.includes("threshold")) return "tempo";
@@ -2189,6 +2195,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   const stravaInput = () => ({ range_start: diso(todayNum() - 70) + "T00:00:00", first: 100 });
   const actKind = (a) => /^(Run|TrailRun|VirtualRun)$/.test(a.sport) ? "run"
     : /^(WeightTraining|Crossfit|HighIntensityIntervalTraining|Workout|Elliptical|StairStepper|Rowing|VirtualRow|RockClimbing)$/.test(a.sport) ? "gym"
+    : /^(Ride|VirtualRide|EBikeRide|MountainBikeRide|GravelRide|EMountainBikeRide|Handcycle|Velomobile)$/.test(a.sport) ? "ride"
     : /^(Walk|Hike|Yoga|Pilates)$/.test(a.sport) ? "rest" : "other";
   function normAct(a) {
     if (!a || !a.id || !a.start_local) return null;
@@ -2232,16 +2239,16 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     else SV.state = SV.acts.length ? "stale" : "error";                                // a blip: keep what we had
     SV.code = code; render();
   }
-  function stravaMatches() { // per day: runs to run sessions and workouts to gym sessions, in order
+  function stravaMatches() { // per day: runs to runs, workouts to gym sessions, rides to rides, in order; kinds never cross
     const m = new Map(); if (!SV.acts.length) return m;
     const days = new Map();
     for (const pl of datedPlans(true)) for (const x of pl.info.items) {
-      if (x.day.kind !== "run" && x.day.kind !== "gym") continue;
+      if (x.day.kind !== "run" && x.day.kind !== "gym" && x.day.kind !== "ride") continue;
       if (!days.has(x.n)) days.set(x.n, []); days.get(x.n).push({ pid: pl.p.id, x });
     }
     days.forEach((items, n) => {
       const acts = SV.byDay.get(n) || [];
-      for (const kind of ["run", "gym"]) {
+      for (const kind of ["run", "gym", "ride"]) {
         const have = acts.filter((a) => actKind(a) === kind);
         items.filter((i) => i.x.day.kind === kind).forEach((i, j) => { if (have[j]) m.set(i.pid + "|" + i.x.k, have[j]); });
       }
