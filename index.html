@@ -1226,6 +1226,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       zones: d.zones === "strava" ? "strava" : "max",   // with a max heart rate set, zones come from it unless you pick Strava's
       units: d.units === "mi" || d.units === "km" ? d.units : "", // "" = same as Strava
       share: d.share !== false,                       // your coaches see your progress
+      shareWeight: d.shareWeight !== false,           // your coaches see your weight (the iPhone app's switch)
       created: Number(d.created) || 0, onboarded: Number(d.onboarded) || 0,
     };
   }
