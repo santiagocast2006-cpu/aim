@@ -861,6 +861,10 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
 .ag-row.race .ag-open small { color: color-mix(in srgb, var(--bg) 70%, transparent); }
 .ag-row.race .check { background: transparent; border-color: color-mix(in srgb, var(--bg) 55%, transparent); }
 .ag-row.race .check.on { background: var(--bg); border-color: var(--bg); color: var(--fg); }
+.ag-row.extra { background: var(--good-soft); padding: 0 12px; margin: 2px 0; }
+.ag-row.extra .ag-open small { color: var(--good); }
+.ag-done { width: 26px; height: 26px; flex: none; display: grid; place-items: center; color: var(--good); }
+.ag-done svg { width: 16px; height: 16px; }
 .sp-date { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .sp-date svg { width: 12px; height: 12px; }
 .dates-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 16px; font-size: 15px; }
@@ -1080,7 +1084,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     backTo: "",                 // "home" when a session was opened from the Calendar
     search: { open: false, q: "" },
     showPast: false,
-    noauto: new Map(),          // pid -> {key: ts}: sessions unticked by hand, never auto-ticked from Strava again
+    noauto: new Map(),          // pid -> {key: ts}: sessions unticked by hand; a workout that started before ts never auto-ticks them
     progressReady: false,       // your ticks as the server has them (not a cached or failed load): auto-tick waits for this
     progExists: new Set(),      // pids whose progress doc exists on the server
     admin: false, isOwner: false, // admin = coach (Owner or Editor); canEdit is admin unless previewing as a member
@@ -1533,7 +1537,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     if (!S.me || !S.progressWritable) return;
     if (!S.progressReady) { toast(S.progressErr ? "Your ticks didn't load. Reload AIM to tick sessions." : "Still loading your progress. Try again in a moment."); return; } // never write over ticks we haven't seen yet
     const cur = { ...(S.progress.get(pid) || {}) }, no = { ...(S.noauto.get(pid) || {}) }, ts = Date.now(), on = !cur[did];
-    if (on) { cur[did] = ts; no[did] = 0; } else { cur[did] = 0; no[did] = ts; } // unticked by hand: Strava leaves it alone from now on; 0 = not done
+    if (on) { cur[did] = ts; no[did] = 0; } else { cur[did] = 0; no[did] = ts; } // unticked by hand: workouts that started before now never re-tick it; 0 = not done
     S.progress.set(pid, cur); S.noauto.set(pid, no);
     saveTicks(pid, { done: { [did]: cur[did] }, noauto: { [did]: no[did] } }, 120);
     render();
@@ -2136,6 +2140,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       if (!isNaN(pl.info.race) && !(pl.info.raceItem && pl.info.raceItem.n === pl.info.race)) put(pl.info.race, { pl, pi, x: null });
       pl.info.races.forEach((r) => { if (!pl.info.items.some((x) => x.n === r.n && RACE_RE.test(x.day.name))) put(r.n, { pl, pi, x: null, race: r.name }); });
     });
+    extraActs().forEach((a) => put(a.n, { extra: a })); // off-plan workouts, after every plan's sessions that day
     const after = (e) => (isNaN(e.pl.info.race) ? 1 : 0); // within a day, a race plan's session (the run) is listed before add-on plans stacked after it
     const ns = [...byDay.keys()], lo = Math.min(...ns), hi = Math.max(...ns);
     const firstWk = lo - dow(lo), lastWk = hi - dow(hi), nowWk = t - dow(t);
@@ -2143,7 +2148,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     const cds = plans.flatMap((x) => x.info.races.length ? x.info.races.map((r) => ({ d: r.n - t, name: r.name })) : x.info.toRace != null ? [{ d: x.info.toRace, name: x.label }] : [])
       .filter((c) => c.d >= 0).sort((a, b) => a.d - b.d);
     const pins = cds.map((c) => `<span class="cd"><b class="tnum">${c.d === 0 ? "Race day" : c.d + "d"}</b> ${esc(c.name)}</span>`).join("");
-    const shown = new Set(); byDay.forEach((es, n) => { if (n >= from) es.forEach((e) => shown.add(e.pi)); });
+    const shown = new Set(); byDay.forEach((es, n) => { if (n >= from) es.forEach((e) => { if (!e.extra) shown.add(e.pi); }); });
     const solo = shown.size === 1; // only one plan in the weeks shown: rows don't need its name
     let h = `<div class="ag-pin"><span class="ag-cds">${pins || `<span class="cd">${esc(fmt(t, { weekday: "long", month: "short", day: "numeric" }))}</span>`}</span>
       <button class="btn sm off" id="ag-jump" data-act="cal-today">Today</button></div>${stravaNote()}`;
@@ -2163,10 +2168,10 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       const tally = mi.plan > 0 || (started && mi.done > 0) ? `<span class="ag-wk-mi">${started ? `${mi.done.toFixed(1)} / ${mi.plan.toFixed(1)} ${mi.unit}` : `${mi.plan.toFixed(1)} ${mi.unit}`}</span>` : "";
       h += `<div class="ag-wk tnum"><span>${esc(fmt(wk, { month: "short", day: "numeric" }))} – ${esc(fmt(wk + 6, sameMonth ? { day: "numeric" } : { month: "short", day: "numeric" }))}${wname ? " · " + esc(wname) : ""}</span>${tally}</div>`;
       for (let n = wk; n < wk + 7; n++) {
-        const es = (byDay.get(n) || []).sort((a, b) => after(a) - after(b) || a.pi - b.pi || (a.x ? a.x.rep : 99) - (b.x ? b.x.rep : 99));
+        const es = (byDay.get(n) || []).sort((a, b) => (a.extra ? 1 : 0) - (b.extra ? 1 : 0) || (a.extra ? a.extra.start.localeCompare(b.extra.start) : after(a) - after(b) || a.pi - b.pi || (a.x ? a.x.rep : 99) - (b.x ? b.x.rep : 99)));
         h += `<div class="ag-day ${n === t ? "today" : ""}" ${n === t ? 'id="ag-today"' : ""}>
           <div class="ag-date"><small>${esc(fmt(n, { weekday: "short" }))}</small><b class="tnum">${esc(fmt(n, { day: "numeric" }))}</b></div>
-          <div class="ag-items">${es.length ? es.map((e) => agendaRow(e, t, solo, !wname)).join("") : '<div class="ag-none"></div>'}</div></div>`;
+          <div class="ag-items">${es.length ? es.map((e) => (e.extra ? extraRow(e.extra) : agendaRow(e, t, solo, !wname))).join("") : '<div class="ag-none"></div>'}</div></div>`;
       }
     }
     return `<div id="ag-ready" class="agenda">${assignCard()}${h}</div>`;
@@ -2257,19 +2262,30 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     return m;
   }
   const matchOf = (pid, k) => (SV.match || (SV.match = stravaMatches())).get(pid + "|" + k);
-  function autoTick() { // a Strava workout that matches a session ticks it, once; a session you unticked stays unticked
+  const untickBlocks = (no, start) => Number(no) > 0 && !(start > Number(no)); // a hand untick blocks workouts that started at or before it
+  function extraActs() { // workouts that paired with no session: listed on their day as off-plan, never ticked
+    const paired = new Set([...(SV.match || (SV.match = stravaMatches())).values()].map((a) => a.id));
+    return SV.acts.filter((a) => !paired.has(a.id));
+  }
+  function extraRow(a) { // an extra: its kind, distance and time, labelled off-plan, with a plain check that reads as done
+    const k = actKind(a), title = k === "run" ? "Run" : k === "ride" ? "Ride" : k === "gym" ? "Gym" : a.name || "Workout";
+    const line = [a.dist > 0 ? fmtDist(a.dist) : "", fmtClock(a.moving)].filter(Boolean).join(" · ");
+    return `<div class="ag-row extra" role="group" aria-label="${esc(title + ", not on the plan, done, " + line)}"><span class="ag-open"><b>${esc(title)}</b><small>Not on the plan</small><span class="ag-res tnum">${esc(line)}</span></span><span class="ag-done" aria-hidden="true">${I.check}</span></div>`;
+  }
+  function autoTick() { // a workout that matches a session ticks it, once; a hand untick keeps it off for workouts that started before the untick
     if (!S.me || !S.progressReady || !S.progressWritable || !SV.acts.length || !S.loaded.has("programs") || (S.admin && !S.loaded.has("library"))) return;
     const touched = new Map(); let count = 0;
     stravaMatches().forEach((a, key) => {
+      const i = key.indexOf("|"), pid = key.slice(0, i), k = key.slice(i + 1);
+      const done = S.progress.get(pid) || {}, no = S.noauto.get(pid) || {}, start = Date.parse(a.start);
+      if (done[k] || untickBlocks(no[k], start)) return; // blocked keys aren't remembered: a later workout may still tick them
       if (SV.ticked.has(key)) return;
       SV.ticked.add(key);
-      const i = key.indexOf("|"), pid = key.slice(0, i), k = key.slice(i + 1);
-      const done = S.progress.get(pid) || {}, no = S.noauto.get(pid) || {};
-      if (done[k] || no[k]) return;
-      const ts = Date.parse(a.start) || Date.now();
-      S.progress.set(pid, { ...done, [k]: ts }); (touched.get(pid) || touched.set(pid, {}).get(pid))[k] = ts; count++;
+      const ts = start || Date.now();
+      S.progress.set(pid, { ...done, [k]: ts }); if (no[k]) S.noauto.set(pid, { ...no, [k]: 0 });
+      (touched.get(pid) || touched.set(pid, {}).get(pid))[k] = ts; count++;
     });
-    touched.forEach((ks, pid) => saveTicks(pid, { done: ks }, 150)); // only the new ticks: never re-adds one another device took off
+    touched.forEach((ks, pid) => saveTicks(pid, { done: ks, noauto: Object.fromEntries(Object.keys(ks).map((k) => [k, 0])) }, 150)); // only the new ticks: never re-adds one another device took off
     if (count) { render(); toast("Ticked " + plural(count, "session", "sessions") + " from your workouts"); }
   }
   const fmtDist = (m) => (SV.imperial ? (m / 1609.344).toFixed(1) + " mi" : (m / 1000).toFixed(1) + " km");
