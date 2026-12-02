@@ -2256,10 +2256,28 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       const acts = SV.byDay.get(n) || [];
       for (const kind of ["run", "gym", "ride"]) {
         const have = acts.filter((a) => actKind(a) === kind);
-        items.filter((i) => i.x.day.kind === kind).forEach((i, j) => { if (have[j]) m.set(i.pid + "|" + i.x.k, have[j]); });
+        const slots = items.filter((i) => i.x.day.kind === kind);
+        if (kind === "gym") { pairByStyle(have, slots).forEach(([a, i]) => m.set(i.pid + "|" + i.x.k, a)); continue; }
+        slots.forEach((i, j) => { if (have[j]) m.set(i.pid + "|" + i.x.k, have[j]); });
       }
     });
     return m;
+  }
+  // A gym workout or session is a lift (Push, Pull, Legs… recorded as Strength Training), engine work (Engine, HYROX,
+  // machines… recorded as HIIT), or "" when the name doesn't say. WorkoutMatch.style in the iPhone app.
+  const workoutStyle = (name) => /strength|weight ?training|weights|lifting/i.test(name) ? "lift"
+    : /hiit|high[- ]intensity|interval|cross ?training|crossfit|cardio|rowing|elliptical|stair|hyrox|engine|metcon|circuit|emom|amrap/i.test(name) ? "engine" : "";
+  const sessionStyle = (name) => { const s = splitDay(name).rest.trim();
+    return /^(push|pull|legs|upper|lower|strength|hips|race-week upper|full[- ]body strength)\b/i.test(s) ? "lift"
+      : /engine|hyrox|station|sled|wall ?balls?|\brow|\bski|bike|chipper|rounds?\b|e\d*mom|amrap|\bsim(ulation)?\b|circuit|wod|metcon|burpee|ladder/i.test(s) ? "engine" : ""; };
+  function pairByStyle(acts, slots) { // a strength workout goes to the lifting session and HIIT to the engine one, whichever the plan lists first
+    const free = slots.map((_, i) => i), out = [], left = [];
+    for (const a of acts) {
+      const st = workoutStyle(a.name), at = st ? free.findIndex((i) => sessionStyle(slots[i].x.day.name) === st) : -1;
+      if (at >= 0) out.push([a, slots[free.splice(at, 1)[0]]]); else left.push(a);
+    }
+    left.forEach((a, j) => { if (j < free.length) out.push([a, slots[free[j]]]); });
+    return out;
   }
   const matchOf = (pid, k) => (SV.match || (SV.match = stravaMatches())).get(pid + "|" + k);
   const untickBlocks = (no, start) => Number(no) > 0 && !(start > Number(no)); // a hand untick blocks workouts that started at or before it
