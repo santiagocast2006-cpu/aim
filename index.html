@@ -322,6 +322,67 @@
     async disconnect() { const { data } = await sb.functions.invoke("strava", { body: { action: "disconnect" } }); if (!data || !data.ok) throw err("unavailable"); },
   };
 
+  // ---------- lift log: strength sets (table lift_sets, own rows only) ----------
+  // Kept in this browser too, with a queue of unsent changes, so a set logged where there's no signal isn't lost:
+  // it goes up when the connection is back, or the next time AIM opens here. Rows are the table's own columns.
+  const LIFT_COLS = "id,day,exercise,weight_lb,load,reps,rir,planned,program_id,session_key,logged_ms";
+  const liftKey = () => "aim.lifts." + me();
+  let liftMem = null; // when the browser won't store anything, at least this visit works
+  const liftRead = () => { let v = null; try { v = JSON.parse(localStorage.getItem(liftKey())); } catch (e) {} return v && Array.isArray(v.rows) && Array.isArray(v.queue) ? v : liftMem || { rows: [], queue: [] }; };
+  const liftWrite = (v) => { liftMem = v; try { localStorage.setItem(liftKey(), JSON.stringify(v)); } catch (e) {} };
+  const liftSubs = new Set(), liftTouched = new Map(); // id → when it last changed here, and to what (null: deleted)
+  const liftTell = (e) => liftSubs.forEach((f) => f(e));
+  const liftApply = (rows, id, row) => { const out = rows.filter((r) => r.id !== id); if (row) out.push(row); return out; };
+  let liftSending = null;
+  function liftChange(id, row) { // here at once, then the server
+    const v = liftRead();
+    v.rows = liftApply(v.rows, id, row);
+    v.queue.push({ q: crypto.randomUUID(), id, row });
+    liftWrite(v); liftTouched.set(id, { at: performance.now(), row }); liftTell();
+    liftSend().catch(() => {});
+  }
+  function liftSend() { // in order; stops at the first network failure and keeps the rest
+    if (!liftSending) liftSending = (async () => {
+      for (let next; (next = liftRead().queue[0]);) {
+        const { error } = next.row
+          ? await sb.from("lift_sets").upsert({ ...next.row, user_id: me() }, { onConflict: "user_id,id" })
+          : await sb.from("lift_sets").delete().eq("user_id", me()).eq("id", next.id);
+        const refused = error && /^(42501|22|23)/.test(String(error.code || "")); // the server said no: retrying can't help
+        if (error && !refused) throw wrap(error);
+        const v = liftRead(); v.queue = v.queue.filter((x) => x.q !== next.q); liftWrite(v);
+        if (refused) liftTell(wrap(error));
+      }
+    })().finally(() => { liftSending = null; liftTell(); });
+    return liftSending;
+  }
+  async function liftPull() { // send, then the server's rows are the whole truth, except what changed here meanwhile
+    const started = performance.now(), rows = [];
+    await liftSend();
+    for (let i = 0; ; i += 1000) {
+      const page = must(await sb.from("lift_sets").select(LIFT_COLS).eq("user_id", me()).order("id").range(i, i + 999));
+      rows.push(...page);
+      if (page.length < 1000) break;
+    }
+    const v = liftRead(); let all = rows;
+    liftTouched.forEach((t, id) => { if (t.at >= started) all = liftApply(all, id, t.row); });
+    v.queue.forEach((x) => { all = liftApply(all, x.id, x.row); });
+    v.rows = all; liftWrite(v); liftTell();
+  }
+  window.aimLifts = {
+    start(onChange) { // the browser's copy now, the server's when it answers, then again whenever you come back to the page
+      liftSubs.add(onChange); onChange();
+      const pull = debounce(() => liftPull().catch(() => liftTell()), 200);
+      pull(); listen("lift_sets", pull);
+      setInterval(() => { if (liftRead().queue.length) liftSend().catch(() => {}); }, 20000);
+    },
+    rows: () => liftRead().rows,
+    waiting: () => liftRead().queue.length,
+    save: (row) => liftChange(row.id, row),
+    remove: (id) => liftChange(id, null),
+  };
+  // Signing out leaves no weights behind in this browser, unless some never reached the server.
+  async function liftForget() { await liftSend().catch(() => {}); if (!liftRead().queue.length) { try { localStorage.removeItem(liftKey()); } catch (e) {} } }
+
   const downloads = { save: async ({ filename, data }) => {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([data], { type: "application/json" })); a.download = filename;
@@ -331,7 +392,7 @@
   // ---------- sign-in: the page waits behind this until someone is signed in ----------
   let signedIn;
   const ready = new Promise((res) => { signedIn = res; });
-  window.aimSignOut = async () => { await sb.auth.signOut({ scope: "local" }); location.reload(); }; // this browser only: the phone stays signed in
+  window.aimSignOut = async () => { await Promise.race([liftForget(), new Promise((r) => setTimeout(r, 4000))]); await sb.auth.signOut({ scope: "local" }); location.reload(); }; // this browser only: the phone stays signed in
   // Deletes the account and everything of theirs on the server (delete_my_account), then forgets it in this browser.
   window.aimDeleteAccount = async () => {
     await window.aimStrava.disconnect().catch(() => {});
@@ -617,6 +678,41 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
 .nav-card:disabled { opacity: .45; cursor: default; }
 .complete-big { width: 100%; justify-content: center; padding: 12px 16px; font-size: 16px; margin-top: 24px; }
 .skeleton { height: 14px; border-radius: 6px; background: var(--surface-2); margin: 10px 0; }
+
+/* lift log */
+.lf { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 100%; text-align: left; border: 0; background: none; color: inherit; padding: 4px 0 10px; font-size: 14px; line-height: 1.35; }
+.lf > .go { flex: none; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 8px 13px; font-weight: 600; }
+.lf > .go svg { width: 14px; height: 14px; }
+.lf .tx { display: grid; min-width: 0; color: var(--muted); }
+.lf .tx b { color: var(--fg); font-weight: 600; } .lf .tx b.ok { color: var(--good); }
+.lf-sheet { position: fixed; z-index: 51; left: 0; right: 0; bottom: 0; max-height: 92%; display: flex; flex-direction: column; background: var(--bg); border-radius: 18px 18px 0 0; border-top: 1px solid var(--line); }
+@media (min-width: 900px) { .lf-sheet { left: 50%; right: auto; width: 520px; transform: translateX(-50%); bottom: 5vh; max-height: 90vh; border: 1px solid var(--line); border-radius: 18px; } }
+.lf-body { overflow-y: auto; padding: 14px 16px 18px; display: grid; gap: 14px; align-content: start; }
+.lf-top { display: flex; align-items: center; gap: 8px; } .lf-top .spacer { flex: 1; }
+.lf-top input[type="date"] { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 6px 12px; font-size: 14px; }
+.lf-name { font-family: var(--font-display); font-weight: 800; font-size: 24px; line-height: 1.15; }
+.lf-last { padding: 12px 14px; display: grid; gap: 2px; } .lf-last b { font-size: 22px; font-weight: 800; }
+.lf-row { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: baseline; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 15px; }
+.lf-row > small, .lf-row .muted { color: var(--muted); font-size: 13px; } .lf-row .d { min-width: 52px; color: var(--muted); }
+.lf-up { color: var(--good); font-weight: 600; font-size: 14px; } .lf-same { color: var(--muted); font-weight: 600; font-size: 14px; }
+.lf-in { border-top: 1px solid var(--line); background: var(--surface); padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); display: grid; gap: 10px; }
+@media (min-width: 900px) { .lf-in { border-radius: 0 0 18px 18px; } }
+.lf-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lf-num { display: grid; gap: 4px; text-align: center; font-size: 13px; color: var(--muted); } .lf-num.hand > span { color: var(--fg); font-weight: 700; }
+.lf-num > div { display: flex; background: var(--surface-2); border-radius: 12px; }
+.lf-num button { flex: none; width: 46px; height: 54px; border: 0; background: none; font-size: 22px; font-weight: 700; color: var(--fg); }
+.lf-num input { flex: 1; width: 0; min-width: 0; border: 0; background: none; text-align: center; font-size: 24px; font-weight: 800; color: var(--fg); padding: 0; }
+.lf-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-items: center; }
+.lf-seg button { border: 1px solid var(--line); background: var(--surface-2); color: var(--fg); border-radius: 999px; padding: 9px 4px; font-size: 14px; font-weight: 600; }
+.lf-seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.lf-seg > span { font-size: 13px; color: var(--muted); }
+.lf-go { display: flex; gap: 8px; } .lf-go .dock-cta { flex: 1; justify-content: center; box-shadow: none; }
+.lf-err { color: var(--danger); font-size: 13px; }
+.lf-pick { display: flex; justify-content: space-between; gap: 10px; width: 100%; text-align: left; padding: 13px 14px; color: inherit; font-weight: 500; } .lf-pick small { color: var(--muted); }
+.lf-ex { border-bottom: 1px solid var(--line); } .lf-ex:last-child { border-bottom: 0; }
+.lf-ex > button { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; border: 0; background: none; color: inherit; padding: 13px 14px; }
+.lf-ex > button > span:first-child { flex: 1; min-width: 0; display: grid; } .lf-ex small { color: var(--muted); font-size: 13px; }
+.lf-ex .hist { padding: 0 14px 12px; }
 
 /* block editor */
 .blk-edit { padding: 12px; display: grid; gap: 8px; margin-bottom: 12px; }
@@ -1114,7 +1210,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   }
   window.addEventListener("hashchange", () => {
     if (S.route.view === "home" && homeTab() === "calendar") S.homeScroll = window.scrollY;
-    S.route = parseRoute(); S.confirm = ""; S.drawer = false; S.itemMenu = ""; S.schedForm = ""; S.search.open = false;
+    S.route = parseRoute(); S.confirm = ""; S.drawer = false; S.itemMenu = ""; S.schedForm = ""; S.search.open = false; LF.open = null;
     SV.perf.forEach((v, id) => { if (v && v.retryable) SV.perf.delete(id); });
     SV.streams.forEach((v, id) => { if (v && v.retryable) SV.streams.delete(id); });
     if (S.route.view === "home" && !S.jump) S.jump = S.homeScroll != null ? "restore" : "today";
@@ -1469,6 +1565,12 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       });
     }
 
+    if (S.me && window.aimLifts) window.aimLifts.start((e) => {
+      if (e) toast("The server refused a set: " + e.message);
+      const rows = window.aimLifts.rows(), waiting = window.aimLifts.waiting();
+      if (waiting === LF.waiting && JSON.stringify(rows) === JSON.stringify(LF.rows)) return;
+      LF.rows = rows; LF.waiting = waiting; render();
+    });
     if (S.me) {
       db.collection(PATH.user()).onSnapshot((snap) => {
         let changed = false;
@@ -1686,9 +1788,10 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     h = h.replace(/(^|[^*\w])\*(\S(?:[^*]*?\S)?)\*(?![*\w])/g, "$1<em>$2</em>");
     return h;
   }
-  function renderBody(src) {
+  function renderBody(src, log) { // log(line) → HTML under an exercise line of a strength session (its Log button)
     const lines = String(src || "").replace(/\r/g, "").split("\n");
     let html = ""; const stack = []; let para = [];
+    const lift = (t) => { const l = log && lfLine(t); return l ? log(l) : ""; };
     const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
     const closeTo = (n) => { while (stack.length > n) html += "</li></" + stack.pop() + ">"; };
     for (const raw of lines) {
@@ -1709,7 +1812,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
           stack.push(t);
           if (stack.length < level + 1) html += '<li class="ghost">';
         }
-        html += "<li>" + inline(m[3]);
+        html += "<li>" + inline(m[3]) + lift(m[3]);
         continue;
       }
       if (!line.trim()) { flushPara(); closeTo(0); continue; }
@@ -1719,9 +1822,157 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       const hm = line.match(/^\s*#{1,4}\s+(.*)$/);
       if (hm) { flushPara(); html += "<h4>" + inline(hm[1]) + "</h4>"; continue; }
       para.push(line.trim());
+      const row = lift(line);
+      if (row) { flushPara(); html += row; }
     }
     flushPara(); closeTo(0);
     return html;
+  }
+
+
+  /* ---------- lift log: weight and reps under each exercise line of a strength session ----------
+     The rules are AIM/Logic/Lifts.swift in the iPhone app: keep them in step. Rows are lift_sets columns (always pounds). */
+  const LF = { rows: [], waiting: 0, open: null, hist: "" };
+  const LF_LINE = /^\s*\*\*(.+?)\*\*\s*[·:,–—-]?\s*\d+\s*[×x]\s*(\d+)(?!\d|\.\d)(?!\s*(?:m|km|mi|yd|ft|s|sec|secs|seconds|min|mins|minutes|cal|cals|lengths?)\b)/i;
+  const lfBlock = (title) => !/^(warm|cool|activation|mobility|stretch|note|coach|steps)/i.test(title);
+  const lfClean = (s) => String(s).trim().split(/\s+/).join(" ").slice(0, 80).trim();
+  const LF_ALIAS = { db: "dumbbell", dbs: "dumbbell", bb: "barbell", kb: "kettlebell", kbs: "kettlebell" };
+  const lfKey = (n) => (String(n || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).map((w) => LF_ALIAS[w] || (w.length > 2 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w)).join(" ");
+  function lfLine(text) {
+    const m = LF_LINE.exec(text); if (!m) return null;
+    const name = lfClean(m[1].replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\s*@.*$/, "")), reps = parseInt(m[2], 10);
+    return lfKey(name) && reps > 0 ? { name, reps: Math.min(reps, 500) } : null;
+  }
+  const lfLines = (blocks) => blocks.filter((b) => lfBlock(b.title)).flatMap((b) => b.body.split("\n").map((l) => lfLine(l.replace(/^\s*([-*•]|\d+[.)])\s+/, ""))).filter(Boolean));
+  function lfGuess(name) {
+    const k = " " + lfKey(name) + " ", has = (xs) => xs.some((x) => k.includes(" " + x + " "));
+    return has(["dumbbell", "farmer"]) ? "hand" : has(["pull up", "pullup", "chin up", "chinup", "dip", "push up", "pushup", "muscle up"]) ? "added" : "total";
+  }
+  const lfOrder = (a) => [...a].sort((x, y) => x.logged_ms - y.logged_ms || (x.id < y.id ? -1 : 1));
+  const lfNewest = (a) => [...a].sort((x, y) => (x.day === y.day ? y.logged_ms - x.logged_ms : x.day < y.day ? 1 : -1));
+  const lfBest = (a) => a.reduce((b, s) => (!b || s.weight_lb > b.weight_lb || (s.weight_lb === b.weight_lb && s.reps > b.reps) ? s : b), null);
+  function lfHistory(name, rows) { // one entry per day, newest first
+    const k = lfKey(name), days = new Map();
+    (rows || LF.rows).forEach((s) => { if (lfKey(s.exercise) === k) days.set(s.day, [...(days.get(s.day) || []), s]); });
+    return [...days].map(([day, sets]) => ({ day, sets: lfOrder(sets), best: lfBest(sets) })).sort((a, b) => (a.day < b.day ? 1 : -1));
+  }
+  const lfEarlier = (pid, k, day) => LF.rows.filter((s) => s.day <= day && !(s.program_id === pid && s.session_key === k)); // any other session up to that day
+  const lfLast = (name, pid, k, day) => lfHistory(name, lfEarlier(pid, k, day))[0] || null;
+  function lfNames(rows) { const seen = new Set(), out = []; lfNewest(rows).forEach((s) => { const k = lfKey(s.exercise); if (!seen.has(k)) { seen.add(k); out.push(s.exercise); } }); return out; }
+  function lfUsual(planned) { // swapped it last time? start on the swap
+    const k = lfKey(planned), last = lfNewest(LF.rows.filter((s) => lfKey(s.planned || s.exercise) === k))[0];
+    return last ? (lfKey(last.exercise) === k ? planned : last.exercise) : planned;
+  }
+  function lfSuggest(planned, typed) {
+    const k = planned && lfKey(planned), seen = new Set(), q = lfKey(typed);
+    const all = [...(planned ? [...lfNames(LF.rows.filter((s) => s.planned && lfKey(s.planned) === k)), planned] : []), ...lfNames(LF.rows)].filter((n) => !seen.has(lfKey(n)) && seen.add(lfKey(n)));
+    const hits = q ? all.filter((n) => lfKey(n).includes(q)) : all;
+    return (hits.length ? hits : all).slice(0, 8);
+  }
+  const lfOfLine = (pid, k, planned) => lfOrder(LF.rows.filter((s) => s.program_id === pid && s.session_key === k && s.planned && lfKey(s.planned) === lfKey(planned)));
+  function lfExtras(pid, k, lines) { // this session's sets that belong to none of its lines
+    const known = new Set(lines.map((l) => lfKey(l.name))), out = [];
+    lfOrder(LF.rows.filter((s) => s.program_id === pid && s.session_key === k && !(s.planned && known.has(lfKey(s.planned))))).forEach((s) => {
+      const g = out.find((x) => lfKey(x.name) === lfKey(s.exercise)); if (g) g.sets.push(s); else out.push({ name: s.exercise, sets: [s] });
+    });
+    return out;
+  }
+  const LB_KG = 2.2046226218;
+  const lfMetric = () => !!(S.profile && S.profile.units === "km");
+  const lfUnit = () => (lfMetric() ? "kg" : "lb");
+  const lfVal = (lb) => (lfMetric() ? lb / LB_KG : lb);
+  const lfNum = (v) => String(Math.round(v * 100) / 100);
+  function lfWeight(s) {
+    const n = lfNum(lfVal(s.weight_lb)) + " " + lfUnit();
+    return s.load === "hand" ? n + " per hand" : !s.weight_lb ? "body weight" : s.load === "added" ? "+" + n : n;
+  }
+  const lfText = (s) => lfWeight(s) + " × " + s.reps;
+  function lfShort(sets) {
+    const f = sets[0]; if (!f) return "";
+    if (sets.some((s) => s.load !== f.load) || (f.load !== "hand" && sets.some((s) => !s.weight_lb))) return sets.map(lfText).join(", ");
+    return sets.map((s) => (f.load === "added" ? "+" : "") + lfNum(lfVal(s.weight_lb)) + " × " + s.reps).join(", ") + " " + lfUnit() + (f.load === "hand" ? " per hand" : "");
+  }
+  function lfChange(now, then) {
+    if (!then || now.load !== then.load) return "";
+    const d = lfVal(now.weight_lb) - lfVal(then.weight_lb), r = now.reps - then.reps;
+    if (Math.abs(d) >= 0.05) return (d > 0 ? "+" : "−") + lfNum(Math.abs(d)) + " " + lfUnit();
+    return r ? (r > 0 ? "+" : "−") + plural(Math.abs(r), "rep", "reps") : "same";
+  }
+  const lfChangeHtml = (t) => (t ? `<span class="${t[0] === "+" ? "lf-up" : "lf-same"} tnum">${t}</span>` : "<span></span>");
+  const lfDate = (iso, o) => fmt(dnum(iso), o || { month: "short", day: "numeric" });
+  const lfDay = (item) => diso(Math.min(item ? item.n : todayNum(), todayNum())); // a past session logs on its own day
+
+  function lfRow(pid, k, day, name, sets, planned, reps) {
+    const last = lfLast(name, pid, k, day), swapped = planned && lfKey(planned) !== lfKey(name);
+    return `<button class="lf" data-act="lf-open" data-pid="${esc(pid)}" data-k="${esc(k)}" data-day="${day}" data-name="${esc(name)}" data-planned="${esc(planned || "")}" data-reps="${reps || ""}" aria-label="Log ${esc(name)}">
+      <span class="go tnum">${I.plus}${sets.length ? "Set " + (sets.length + 1) : "Log"}</span><span class="tx tnum">${swapped ? `<b>${esc(name)}</b>` : ""}${sets.length ? `<b class="ok">${esc(lfShort(sets))}</b>` : ""}${last ? `<span>Last time: ${esc(lfText(last.best))}</span>` : sets.length ? "" : "<span>No weight logged yet</span>"}</span></button>`;
+  }
+  function lfLineRow(pid, k, day, l) {
+    const sets = lfOfLine(pid, k, l.name);
+    return lfRow(pid, k, day, sets.length ? sets[sets.length - 1].exercise : lfUsual(l.name), sets, l.name, l.reps);
+  }
+  function lfFoot(pid, k, day, blocks) {
+    return `<section class="block">${lfExtras(pid, k, lfLines(blocks)).map((x) => `<div class="prose"><strong>${esc(x.name)}</strong></div>` + lfRow(pid, k, day, x.name, x.sets, x.sets[0].planned)).join("")}
+      <button class="btn" data-act="lf-open" data-pid="${esc(pid)}" data-k="${esc(k)}" data-day="${day}" data-name="" data-planned="" data-reps="">${I.plus}Log another exercise</button>
+      <p class="hint" style="margin:8px 0 0">Only you see your weights.${LF.waiting ? " " + plural(LF.waiting, "change is", "changes are") + " waiting for a connection." : ""}</p></section>`;
+  }
+
+  /* the sheet: LF.open = { pid, k, day, planned, name, reps0, naming, typed, w, r, rir, load, edit, err } */
+  function lfSets(o) {
+    return o.planned ? lfOfLine(o.pid, o.k, o.planned) : lfOrder(LF.rows.filter((s) => s.program_id === o.pid && s.session_key === o.k && !s.planned && lfKey(s.exercise) === lfKey(o.name)));
+  }
+  function lfPrefill(o) { // your last set of it here, or last time's best: most sets are one tap on Save
+    const mine = lfSets(o).filter((s) => lfKey(s.exercise) === lfKey(o.name)), last = lfLast(o.name, o.pid, o.k, o.day), from = mine[mine.length - 1] || (last && last.best);
+    o.load = from ? from.load : lfGuess(o.name); o.w = from ? lfNum(lfVal(from.weight_lb)) : ""; o.r = String(from ? from.reps : o.reps0 || ""); o.rir = null; o.err = ""; o.edit = null;
+  }
+  function lfHistHtml(name, rows) {
+    const all = lfHistory(name, rows);
+    return all.map((h, i) => `<div class="lf-row tnum"><span class="d">${esc(lfDate(h.day))}</span><b>${esc(lfText(h.best))}</b>${lfChangeHtml(lfChange(h.best, all[i + 1] && all[i + 1].best))}</div>`).join("");
+  }
+  function lfSheet() {
+    const o = LF.open; if (!o) return "";
+    const close = `<button class="btn sm" data-act="lf-close">Done</button>`;
+    let body, entry = "";
+    if (o.naming) {
+      body = `<div class="lf-top"><span class="lf-name">${o.planned ? "What did you do instead?" : "Which exercise?"}</span><span class="spacer"></span>${close}</div>
+        <form class="search-bar" id="lf-form" style="padding:0"><input id="lf-name" class="search-in" value="${esc(o.typed)}" placeholder="Exercise name" aria-label="Exercise name" maxlength="80" autocomplete="off"><button class="btn primary" type="submit">Use</button></form>
+        ${lfSuggest(o.planned, o.typed).map((n) => `<button class="card lf-pick" data-act="lf-use" data-name="${esc(n)}"><span>${esc(n)}</span>${o.planned && lfKey(n) === lfKey(o.planned) ? "<small>In the plan</small>" : ""}</button>`).join("")}
+        ${o.planned ? `<p class="hint" style="margin:0">This changes only your log, never the workout's text.</p>` : ""}`;
+    } else {
+      const last = lfLast(o.name, o.pid, o.k, o.day), sets = lfSets(o), hist = lfHistHtml(o.name, lfEarlier(o.pid, o.k, o.day)), u = lfUnit();
+      body = `<div class="lf-top"><input type="date" id="lf-day" value="${o.day}" max="${diso(todayNum())}" aria-label="Date"><span class="spacer"></span>${close}</div>
+        <div><div class="lf-top"><span class="lf-name">${esc(o.name)}</span><span class="spacer"></span><button class="btn sm" data-act="lf-change">Change</button></div>
+        ${o.planned && lfKey(o.planned) !== lfKey(o.name) ? `<div class="hint">Instead of ${esc(o.planned)}</div>` : ""}</div>
+        ${last ? `<div class="card lf-last tnum"><span class="eyebrow">Last time · ${esc(lfDate(last.day, { weekday: "short", month: "short", day: "numeric" }))}</span><b>${esc(lfText(last.best))}</b>${last.sets.length > 1 ? `<span class="hint">All sets: ${esc(lfShort(last.sets))}</span>` : ""}</div>` : `<div class="muted">First time logging this one.</div>`}
+        ${sets.length ? `<div><span class="eyebrow">This session</span>${sets.map((s, i) => `<div class="lf-row tnum" style="align-items:center"><small>${i + 1}</small><span><b>${esc(lfText(s))}</b>${lfKey(s.exercise) !== lfKey(o.name) ? `<br><span class="muted">${esc(s.exercise)}</span>` : ""}${s.rir != null ? `<br><span class="muted">${s.rir === 4 ? "4+" : s.rir} left in the tank</span>` : ""}</span><button class="btn sm" data-act="lf-edit" data-id="${s.id}">${o.edit === s.id ? "Editing" : "Edit"}</button></div>`).join("")}</div>` : ""}
+        ${hist ? `<div><span class="eyebrow">Best set each time</span>${hist}</div>` : ""}`;
+      const num = (id, label, v, step, cls) => `<div class="lf-num ${cls}"><div><button data-act="lf-bump" data-for="${id}" data-by="${-step}" aria-label="Less ${label}">−</button><input id="${id}" value="${esc(v)}" inputmode="${id === "lf-r" ? "numeric" : "decimal"}" placeholder="${id === "lf-w" && o.load === "added" ? "0" : "–"}" aria-label="${id === "lf-r" ? "Reps" : "Weight, " + label}" autocomplete="off"><button data-act="lf-bump" data-for="${id}" data-by="${step}" aria-label="More ${label}">+</button></div><span>${label}</span></div>`;
+      entry = `<div class="lf-in"><div class="lf-two">${num("lf-w", o.load === "hand" ? u + " per hand" : o.load === "added" ? u + " added" : u, o.w, lfMetric() ? 2.5 : 5, o.load)}${num("lf-r", "reps", o.r, 1, "")}</div>
+        <div class="lf-seg" role="group" aria-label="The weight is">${[["total", "Total"], ["hand", "Per hand"], ["added", "Added to body"]].map(([v, t]) => `<button data-act="lf-load" data-v="${v}" aria-pressed="${o.load === v}">${t}</button>`).join("")}</div>
+        <div class="lf-seg" role="group" aria-label="Reps left in the tank"><span>Reps left</span>${[0, 1, 2, 3, 4].map((n) => `<button data-act="lf-rir" data-v="${n}" aria-pressed="${o.rir === n}">${n === 4 ? "4+" : n}</button>`).join("")}</div>
+        ${o.err ? `<div class="lf-err" role="alert">${esc(o.err)}</div>` : ""}
+        <div class="lf-go">${o.edit ? `<button class="btn" style="color:var(--danger)" data-act="lf-del">Delete</button><button class="btn" data-act="lf-cancel">Cancel</button>` : ""}<button class="dock-cta" data-act="lf-save">${o.edit ? "Save change" : "Save set " + (sets.length + 1)}</button></div></div>`;
+    }
+    return `<div class="search-scrim" data-act="lf-close"></div><div class="lf-sheet" role="dialog" aria-label="Log weights"><div class="lf-body">${body}</div>${entry}</div>`;
+  }
+  function lfUse(name) { const o = LF.open; if (!o || !lfKey(name)) return; o.name = lfClean(name); o.naming = false; lfPrefill(o); render(); }
+  function lfSave() {
+    const o = LF.open, w = String(o.w).trim().replace(",", "."), v = w === "" && o.load === "added" ? 0 : w === "" ? NaN : Number(w), lb = lfMetric() ? v * LB_KG : v, r = Number(String(o.r).trim());
+    if (!(lb >= 0 && lb <= 2000)) { o.err = "Enter the weight. Use 0 for body weight only."; render(); return; }
+    if (!Number.isInteger(r) || r < 1 || r > 500) { o.err = "Enter the reps."; render(); return; }
+    const old = o.edit && LF.rows.find((s) => s.id === o.edit);
+    const row = old ? { ...old } : { id: crypto.randomUUID(), planned: o.planned ? o.planned.slice(0, 120) : null, program_id: o.pid, session_key: o.k, logged_ms: Date.now() };
+    if (!old || lfNum(lfVal(old.weight_lb)) !== w) row.weight_lb = lb; // untouched on an edit, it stays exactly as saved
+    Object.assign(row, { day: o.day, exercise: o.name, load: o.load, reps: r, rir: o.rir });
+    o.edit = null; o.rir = null; o.err = "";
+    window.aimLifts.save(row);
+  }
+  function lfList() { // Progress → Lifts
+    const names = lfNames(LF.rows);
+    return rvSec("Lifts", !names.length ? `<p class="hint">Tap Log under an exercise in a strength session and its weights show up here.</p>` : `<div class="card">${names.map((n) => {
+      const h = lfHistory(n), open = LF.hist === lfKey(n);
+      return `<div class="lf-ex"><button data-act="lf-hist" data-k="${esc(lfKey(n))}" aria-expanded="${open}"><span><b>${esc(n)}</b><small class="tnum">${esc(lfText(h[0].best))} · ${esc(lfDate(h[0].day))}</small></span>${lfChangeHtml(lfChange(h[0].best, h[1] && h[1].best))}</button>${open ? `<div class="hist">${lfHistHtml(n)}</div>` : ""}</div>`;
+    }).join("")}</div>`);
   }
 
   /* ---------- render ---------- */
@@ -1740,7 +1991,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     else if (r.view === "member") html = viewMember(r.id);
     else if (r.view === "welcome") html = viewWelcome();
     else html = viewHome();
-    $app.innerHTML = html + searchOverlay();
+    $app.innerHTML = html + searchOverlay() + lfSheet();
     document.querySelectorAll("textarea").forEach(grow);
     if (focus) {
       const el = document.getElementById(focus.id);
@@ -2014,7 +2265,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   function viewProgress(pid, week) {
     if (S.status !== "ready") return shell("progress", statusScreen());
     const R = rvPlan(pid);
-    if (!R) return shell("progress", `<h1 class="page-title">Progress</h1><p class="hint">Your progress shows up here once a plan is on your Calendar. Open one in Programs and set its dates.</p>`);
+    if (!R) return shell("progress", `<h1 class="page-title">Progress</h1><p class="hint">Your progress shows up here once a plan is on your Calendar. Open one in Programs and set its dates.</p>${window.aimLifts ? `<div class="rv">${lfList()}</div>` : ""}`);
     if (week) return rvWeekPage(R, R.weeks.find((w) => w.i === week) || R.weeks[0]);
     const cur = rvCurrent(R), to = cur ? cur.i : R.weeks[0].start > R.t ? 0 : R.weeks.length;
     const plans = datedPlans();
@@ -2025,7 +2276,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     if (g) h += `<p class="muted rv-goal">${esc(g)}</p>`;
     const w = cur || [...R.weeks].reverse().find((x) => x.end < R.t);
     if (w) h += rvSec(cur ? "This week" : "Last week", rvSummary(w) + `<button class="card rv-open" data-act="nav" data-v="${rvLink(R.p.id, w.i)}"><b>Week ${w.i} report</b>${I.right}</button>`);
-    h += rvSec("Training", rvMetrics(R, to)) + rvSec("Plan", rvWeeks(R, 0)) + rvKinds(R, to);
+    h += rvSec("Training", rvMetrics(R, to)) + (window.aimLifts ? lfList() : "") + rvSec("Plan", rvWeeks(R, 0)) + rvKinds(R, to);
     return shell("progress", `<div class="rv">${h}</div>`);
   }
   function rvGoal(R) {
@@ -2949,7 +3200,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       const m0 = blocks[0] && /^\s*\*\*([^*\n]{1,80})\*\*\s*$/.exec(blocks[0].body);
       if (m0 && /\d/.test(m0[1])) { summary = m0[1]; blocks = blocks.slice(1); }
       const when = item ? `${esc(fmt(item.n, { weekday: "long", month: "short", day: "numeric" }))} · ${esc(d.week.name)}${item.rep ? " repeat" : ""}` : `${esc(d.week.name)} · Session ${d.di + 1} of ${visibleDays(d.week).length}`;
-      const moving = item && S.itemMenu === item.k;
+      const moving = item && S.itemMenu === item.k, logs = d.kind === "gym" && !!S.me && !!window.aimLifts;
       main = `<h1 class="stitle">${esc(title)}</h1>
         <div class="ssub">${esc(p.name)}</div>
         ${summary ? `<div class="ssum tnum">${esc(summary)}</div>` : ""}
@@ -2960,7 +3211,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       if (!day) main += `<div class="skeleton"></div><div class="skeleton" style="width:80%"></div><div class="skeleton" style="width:60%"></div>`;
       else if (day.error) main += dayFailed();
       else if (!day.blocks.length) main += `<div class="empty"><h2>No workout written yet</h2><p>${S.canEdit ? "Turn on Edit to add blocks like a warm-up, the main set and a cool-down." : "Check back later."}</p>${S.canEdit ? `<button class="btn primary" data-act="toggle-edit">Write this workout</button>` : ""}</div>`;
-      else main += blocks.map((b) => `<section class="block ${/^coach/i.test(b.title) ? "coach" : ""}">${b.title ? `<h2>${esc(b.title)}</h2>` : ""}<div class="prose">${renderBody(b.body)}</div></section>`).join("");
+      else main += blocks.map((b) => `<section class="block ${/^coach/i.test(b.title) ? "coach" : ""}">${b.title ? `<h2>${esc(b.title)}</h2>` : ""}<div class="prose">${renderBody(b.body, logs && lfBlock(b.title) ? (l) => lfLineRow(pid, did, lfDay(item), l) : null)}</div></section>`).join("") + (logs ? lfFoot(pid, did, lfDay(item), blocks) : "");
       main += `<nav class="session-foot" aria-label="Sessions">
         <button class="card nav-card" data-act="open-day" data-pid="${pid}" data-did="${prev ? prev.id : ""}" ${prev ? "" : "disabled"}><small>Previous</small><b>${prev ? esc(prev.name) : "Start of program"}</b></button>
         <button class="card nav-card next" data-act="open-day" data-pid="${pid}" data-did="${next ? next.id : ""}" ${next ? "" : "disabled"}><small>Next</small><b>${next ? esc(next.name) : "End of program"}</b></button>
@@ -3049,6 +3300,28 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     },
     "cal-today": () => { const el = document.getElementById("ag-today"); if (el) el.scrollIntoView({ block: "start" }); },
     "search-open": () => { S.search = { open: true, q: S.search.q || "" }; render(); const i = document.getElementById("search-q"); if (i) i.focus(); },
+    "lf-open": (el) => {
+      const d = el.dataset, o = { pid: d.pid, k: d.k, day: d.day, planned: d.planned, name: d.name, reps0: Number(d.reps) || 0, naming: !d.name, typed: "" };
+      LF.open = o; if (!o.naming) lfPrefill(o);
+      render(); if (o.naming) document.getElementById("lf-name").focus();
+    },
+    "lf-close": () => { LF.open = null; render(); },
+    "lf-change": () => { Object.assign(LF.open, { naming: true, typed: "" }); render(); document.getElementById("lf-name").focus(); },
+    "lf-use": (el) => lfUse(el.dataset.name),
+    "lf-bump": (el) => {
+      const o = LF.open, f = el.dataset.for === "lf-w" ? "w" : "r", v = Number(String(o[f]).replace(",", ".")) || 0;
+      o[f] = lfNum(Math.max(f === "r" ? 1 : 0, v + Number(el.dataset.by))); o.err = ""; document.getElementById(el.dataset.for).value = o[f];
+    },
+    "lf-load": (el) => { LF.open.load = el.dataset.v; render(); },
+    "lf-rir": (el) => { const n = Number(el.dataset.v); LF.open.rir = LF.open.rir === n ? null : n; render(); },
+    "lf-edit": (el) => {
+      const s = LF.rows.find((x) => x.id === el.dataset.id); if (!s) return;
+      Object.assign(LF.open, { edit: s.id, name: s.exercise, day: s.day, load: s.load, w: lfNum(lfVal(s.weight_lb)), r: String(s.reps), rir: s.rir == null ? null : s.rir, err: "" }); render();
+    },
+    "lf-cancel": () => { lfPrefill(LF.open); render(); },
+    "lf-del": () => { const id = LF.open.edit; LF.rows = LF.rows.filter((s) => s.id !== id); lfPrefill(LF.open); render(); window.aimLifts.remove(id); },
+    "lf-save": () => lfSave(),
+    "lf-hist": (el) => { LF.hist = LF.hist === el.dataset.k ? "" : el.dataset.k; render(); },
     "search-close": () => { S.search.open = false; render(); },
     "open-program": (el) => { S.backTo = ""; go("p." + el.dataset.pid); },
     "open-day": (el) => {
@@ -3299,7 +3572,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
         app: "AIM", version: AIM_VERSION, exported: new Date().toISOString(), schema: "see SCHEMA.md in the AIM project",
         profile: S.profile, prefs: S.prefs, programs: names,
         progress: Object.fromEntries([...S.progress].map(([pid, done]) => [pid, { done, noauto: S.noauto.get(pid) || {} }])),
-        schedules: Object.fromEntries(S.schedules),
+        schedules: Object.fromEntries(S.schedules), lifts: LF.rows,
       };
       try { await dl.save({ filename: "aim-my-data-" + diso(todayNum()) + ".json", data: JSON.stringify(out, null, 2) }); toast("Saved"); }
       catch (e) { const c = e && e.code; if (c === "declined") return; toast(c === "rate_limited" ? "A save is already waiting for your OK." : "The file wasn't saved."); }
@@ -3315,6 +3588,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     if (fn) { e.preventDefault(); fn(el); }
   });
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && LF.open) { LF.open = null; render(); return; }
     if (e.key === "Escape" && S.search.open) { S.search.open = false; render(); return; }
     if (e.key === "Escape" && S.drawer) { S.drawer = false; render(); return; }
     const t = e.target;
@@ -3324,8 +3598,11 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
     }
     if (t.tagName === "INPUT" && e.key === "Enter") t.blur();
   });
+  document.addEventListener("focusin", (e) => { if (e.target.id === "lf-w" || e.target.id === "lf-r") { const el = e.target; setTimeout(() => el.select(), 0); } }); // typing replaces the prefilled number
+  document.addEventListener("submit", (e) => { if (e.target.id === "lf-form") { e.preventDefault(); lfUse(LF.open.typed); } });
   document.addEventListener("change", (e) => {
     const el = e.target;
+    if (el.id === "lf-day") { if (!isNaN(dnum(el.value)) && dnum(el.value) <= todayNum()) LF.open.day = el.value; render(); return; }
     if (el.dataset.pf) { render(); return; } // saved while typing; redraw once you're done (zones follow max heart rate)
     if (el.dataset.actChange === "item-move") {
       const pid = el.dataset.pid; const s = clone(S.schedules.get(pid)); const it = s && s.items.find((x) => x.k === el.dataset.k);
@@ -3342,6 +3619,9 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   });
   document.addEventListener("input", (e) => {
     const el = e.target;
+    if (el.id === "lf-w") { LF.open.w = el.value; return; }
+    if (el.id === "lf-r") { LF.open.r = el.value; return; }
+    if (el.id === "lf-name") { LF.open.typed = el.value; render(); return; }
     if (el.id === "search-q") { S.search.q = el.value; render(); return; }
     if (el.dataset.pf) { if (el.tagName === "TEXTAREA") grow(el); editProfile({ [el.dataset.pf]: el.value.trim() }, true); return; }
     const f = el.dataset.field; if (!f) return;
