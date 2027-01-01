@@ -1791,10 +1791,11 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   function renderBody(src, log) { // log(line) → HTML under an exercise line of a strength session (its Log button)
     const lines = String(src || "").replace(/\r/g, "").split("\n");
     let html = ""; const stack = []; let para = [];
-    const lift = (t) => { const l = log && lfLine(t); return l ? log(l) : ""; };
+    const lifts = log ? lfScan(lines) : [];
+    const lift = (i) => (lifts[i] ? log(lifts[i]) : "");
     const flushPara = () => { if (para.length) { html += "<p>" + para.map(inline).join("<br>") + "</p>"; para = []; } };
     const closeTo = (n) => { while (stack.length > n) html += "</li></" + stack.pop() + ">"; };
-    for (const raw of lines) {
+    for (const [i, raw] of lines.entries()) {
       const line = raw.replace(/\t/g, "  ");
       const m = line.match(/^(\s*)([-*•]|\d+[.)])\s+(.*)$/);
       if (m) {
@@ -1812,7 +1813,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
           stack.push(t);
           if (stack.length < level + 1) html += '<li class="ghost">';
         }
-        html += "<li>" + inline(m[3]) + lift(m[3]);
+        html += "<li>" + inline(m[3]) + lift(i);
         continue;
       }
       if (!line.trim()) { flushPara(); closeTo(0); continue; }
@@ -1822,7 +1823,7 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
       const hm = line.match(/^\s*#{1,4}\s+(.*)$/);
       if (hm) { flushPara(); html += "<h4>" + inline(hm[1]) + "</h4>"; continue; }
       para.push(line.trim());
-      const row = lift(line);
+      const row = lift(i);
       if (row) { flushPara(); html += row; }
     }
     flushPara(); closeTo(0);
@@ -1836,17 +1837,50 @@ h1, h2, h3 { text-wrap: balance; margin: 0; }
   const LF_LINE = /^\s*\*\*(.+?)\*\*\s*[·:,–—-]?\s*\d+\s*[×x]\s*(\d+)(?!\d|\.\d)(?!\s*(?:m|km|mi|yd|ft|s|sec|secs|seconds|min|mins|minutes|cal|cals|lengths?)\b)/i;
   const lfBlock = (title) => !/^(warm|cool|activation|mobility|stretch|note|coach|steps)/i.test(title);
   const lfClean = (s) => String(s).trim().split(/\s+/).join(" ").slice(0, 80).trim();
-  const LF_ALIAS = { db: "dumbbell", dbs: "dumbbell", bb: "barbell", kb: "kettlebell", kbs: "kettlebell" };
-  const lfKey = (n) => (String(n || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).map((w) => LF_ALIAS[w] || (w.length > 2 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w)).join(" ");
+  const LF_ALIAS = { db: "dumbbell", dbs: "dumbbell", bb: "barbell", kb: "kettlebell", kbs: "kettlebell", flies: "fly", flye: "fly", flyes: "fly" };
+  const lfKey = (n) => (String(n || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).map((w) => LF_ALIAS[w] || (w.endsWith("sses") ? w.slice(0, -2) : w.length > 2 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w)).join(" ");
   function lfLine(text) {
     const m = LF_LINE.exec(text); if (!m) return null;
     const name = lfClean(m[1].replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/\s*@.*$/, "")), reps = parseInt(m[2], 10);
-    return lfKey(name) && reps > 0 ? { name, reps: Math.min(reps, 500) } : null;
+    return lfKey(name) && !lfFixed(name, text) && reps > 0 ? { name, reps: Math.min(reps, 500) } : null;
   }
-  const lfLines = (blocks) => blocks.filter((b) => lfBlock(b.title)).flatMap((b) => b.body.split("\n").map((l) => lfLine(l.replace(/^\s*([-*•]|\d+[.)])\s+/, ""))).filter(Boolean));
+  const lfHas = (name, xs) => { const k = " " + lfKey(name) + " "; return xs.some((x) => k.includes(" " + x + " ")); };
+  const lfFixed = (name, text) => lfHas(name, ["sled", "farmer", "sandbag", "wall ball"]) || /\brace (?:ball|weight)\b/i.test(text); // one set weight: nothing to log
+  const LF_BODY = ["hollow", "v up", "toe", "dead bug", "burpee", "sit up", "situp", "plank", "crunch", "push up", "pushup", "air squat",
+    "jump", "jack", "mountain climber", "knee raise", "leg raise", "bird dog", "superman", "band", "stretch", "switch", "rope"]; // no button inside a circuit, unless "weighted"
+  const lfGroup = (t) => /\b(?:supersets?|circuit|\d+\s*rounds?)\b/i.test(t); // the moves are on the lines under it
+  const LF_MOVE = /^\s*(\d+)(?:\s*[–-]\s*\d+)?(?:\s*\/\s*(?:side|leg|arm|hand))?\s+(?!(?:m|km|mi|yd|ft|s|sec|secs|seconds?|min|mins|minutes?|cal|cals|calories|lengths?|lb|lbs|kg|rounds?|sets?|reps?|miles?|meters?|metres?)\b)(\p{L}[^,@(·:;~]*)/iu;
+  function lfMove(text, group) { // "10 spider curls @ RPE 8" in a superset or circuit; the header's fuller name wins
+    const m = LF_MOVE.exec(text.replace(/\*\*/g, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")), reps = m ? parseInt(m[1], 10) : 0; if (!reps) return null;
+    let name = lfClean(m[2].replace(/\s+(?:at|with|per|each|to|until|in)\s.*$|\s+each\s*$|\s+[–—-]\s.*$/i, ""));
+    const words = lfKey(name).split(" ").filter(Boolean);
+    if (!words.length || lfFixed(name, text) || (lfHas(name, LF_BODY) && !lfHas(name, ["weighted"]))) return null;
+    const full = group.replace(/^\s*\*\*(.+?)\*\*.*$/, "$1").split(" + ").map(lfClean).find((p) => { const k = lfKey(p).split(" "); return words.every((w) => k.includes(w)) && !lfGroup(p); });
+    name = full || name;
+    return { name: name[0].toUpperCase() + name.slice(1), reps: Math.min(reps, 500) };
+  }
+  function lfScan(lines) { // the exercise on each raw line of a block, or nothing
+    const out = []; let group = null, list = false, para = false;
+    lines.forEach((raw, i) => {
+      const line = raw.replace(/\t/g, "  "), m = line.match(/^(\s*)([-*•]|\d+[.)])\s+(.*)$/);
+      if (m) {
+        const level = Math.min(4, Math.floor(m[1].length / 2)), own = lfLine(m[3]);
+        if (group && level <= group.level) group = null;
+        if (own) out[i] = own; else if (lfGroup(m[3])) group = { text: m[3], level }; else if (group) out[i] = lfMove(m[3], group.text);
+        list = true; para = false; return;
+      }
+      if (!line.trim()) { list = para = false; return; }
+      if (list && /^\s/.test(line)) return; // more of the item above
+      if (lfGroup(line)) group = { text: line, level: -1 }; else if (!para) group = null;
+      list = false; para = true; out[i] = lfLine(line);
+    });
+    return out;
+  }
+  const lfLines = (blocks) => blocks.filter((b) => lfBlock(b.title)).flatMap((b) => lfScan(b.body.replace(/\r/g, "").split("\n")).filter(Boolean));
   function lfGuess(name) {
-    const k = " " + lfKey(name) + " ", has = (xs) => xs.some((x) => k.includes(" " + x + " "));
-    return has(["dumbbell", "farmer"]) ? "hand" : has(["pull up", "pullup", "chin up", "chinup", "dip", "push up", "pushup", "muscle up"]) ? "added" : "total";
+    if (lfHas(name, ["dumbbell", "farmer", "double kettlebell"])) return "hand";
+    if (lfHas(name, ["pull up", "pullup", "chin up", "chinup", "dip", "push up", "pushup", "muscle up"])) return "added";
+    return lfHas(name, ["spider curl", "hammer curl", "reverse fly", "lateral raise", "front raise"]) && !lfHas(name, ["barbell", "ez", "cable", "machine", "plate"]) ? "hand" : "total";
   }
   const lfOrder = (a) => [...a].sort((x, y) => x.logged_ms - y.logged_ms || (x.id < y.id ? -1 : 1));
   const lfNewest = (a) => [...a].sort((x, y) => (x.day === y.day ? y.logged_ms - x.logged_ms : x.day < y.day ? 1 : -1));
